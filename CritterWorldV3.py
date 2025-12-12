@@ -2,14 +2,15 @@ import pygame
 import random
 import math
 import sys
+from collections import deque
 
 # ----------------------
 # World / Camera / Rendering
 # ----------------------
 
 # World size in tiles (logical grid the food + critters live in)
-WORLD_W = 300
-WORLD_H = 300
+WORLD_W = 1400
+WORLD_H = 1000
 
 # Base tile pixel size at zoom = 1.0
 TILE_BASE_SIZE = 10
@@ -18,8 +19,8 @@ TILE_BASE_SIZE = 10
 TARGET_FPS = 80
 
 # Window size in pixels
-SCREEN_WIDTH = 1200
-SCREEN_HEIGHT = 800
+SCREEN_WIDTH = 1800
+SCREEN_HEIGHT = 1200
 
 # Background color for empty space
 BG_COLOR = (10, 10, 15)
@@ -69,6 +70,14 @@ OVERLAY_NONE = 1    # nothing drawn
 OVERLAY_FOOD = 2    # just food heatmap
 OVERLAY_ALL  = 3    # food heatmap + geysers + sources
 
+# Food overlay downsampling (performance when zoomed out)
+FOOD_OVERLAY_TARGET_PX = 16     # bigger = fewer rects drawn (faster, more blocky)
+FOOD_OVERLAY_MAX_BLOCK = 64    # safety cap
+FOOD_OVERLAY_SNAP_BLOCKS = True
+WORLD_BORDER_SHOW_AT_TILESIZE_LEQ = 10   # only draw when zoomed out (tile_size <= this). Set huge to always show.
+WORLD_BORDER_COLOR = (210, 210, 235)
+WORLD_BORDER_WIDTH = 2
+
 # Right-click context menu layout
 MENU_BUTTON_WIDTH = 180
 MENU_BUTTON_HEIGHT = 24
@@ -80,6 +89,14 @@ MENU_OPTIONS = [
     "Spawn Critters...",
 ]
 
+SPECIES_COLOR_PALETTE = [
+    (255, 80, 80),
+    (80, 255, 140),
+    (80, 160, 255),
+    (255, 220, 80),
+    (200, 80, 255),
+    (80, 255, 255),
+]
 
 # ----------------------
 # DNA / Trait Labels
@@ -91,6 +108,25 @@ DNA_NAMES = [
     "Meat", "Grass", "Insects",
 ]
 
+DNA_KEYS = [
+    "vision", "smell", "agility",
+    "size", "strength", "smart",
+    "meat", "grass", "insects",
+]
+# ----------------------
+# Stats / Logging
+# ----------------------
+
+# Do a world census every N *render frames*.
+# (Later we can switch to sim-tick-based if you prefer.)
+STATS_CENSUS_EVERY_TICKS  = 120
+
+# How many census snapshots to keep + show in graphs.
+# Bigger number = longer history, but more drawing work.
+STATS_GRAPH_HISTORY = 5000
+
+# Safety cap so the stats right-panel doesn't overflow the screen.
+STATS_MAX_SPECIES_LISTED = 18
 
 # ----------------------
 # Critter Stat Scales (global caps / interpretation)
@@ -119,11 +155,11 @@ CRITTER_MAX_STEALTH = 100
 CRITTER_MAX_LIFESPAN = 15000
 
 # Max "intended" babies per lifetime (used conceptually / for UI; actual births capped below)
-CRITTER_MAX_BABIES = 4
+CRITTER_MAX_BABIES = 6
 
 # Hard cap for age in ticks when lifespan stat = 1.0
 # A critter's actual max_age = CRITTER_MAX_AGE * LifespanStat
-CRITTER_MAX_AGE = 5000
+CRITTER_MAX_AGE = 15000
 
 
 # ----------------------
@@ -132,7 +168,7 @@ CRITTER_MAX_AGE = 5000
 
 # Base breeding cooldown in ticks.
 # The critter's size & metabolism modify this to produce its personal breed_interval.
-CRITTER_BREED_BASE_COOLDOWN = 100
+CRITTER_BREED_BASE_COOLDOWN = 30000
 
 # Minimum fraction of current energy (0..1) required before the critter will try to breed
 CRITTER_BREED_ENERGY_THRESHOLD = 0.6  # 60%
@@ -143,7 +179,7 @@ CRITTER_BREED_ENERGY_THRESHOLD = 0.6  # 60%
 CRITTER_MUTATION_STRENGTH = 0.15
 
 # Safety cap on how many babies can be produced in a single breeding event
-CRITTER_MAX_BABIES_PER_EVENT = 4
+CRITTER_MAX_BABIES_PER_EVENT = 3
 
 
 # ----------------------
@@ -153,6 +189,8 @@ CRITTER_MAX_BABIES_PER_EVENT = 4
 # Base minimum food "chunk" used when deciding if a tile has enough food to be worth it.
 # The critter's size + smell stat reduces this threshold (better sense => can use smaller patches).
 MIN_FOOD = 10
+
+CRITTER_HUNGER_OVEREAT_MULT = 1.35  # eat up to 135% of max energy when very hungry
 
 # Base fraction of max energy lost per tick by metabolism.
 # Actual loss per tick = CRITTER_BASE_ENERGY_LOSS * energy_max * (functions of Metabolism),
@@ -169,6 +207,8 @@ CRITTER_EAT_UNITS_PER_TICK = 20
 # If meat DNA < this, the critter is treated as non-predatory and will ignore prey.
 CRITTER_HUNT_MEAT_THRESHOLD = 0.33
 
+# Debug logging toggle for critter events
+DEBUG_LOG_EVENTS = True
 # ======================
 # Helpers
 # ======================
@@ -199,6 +239,12 @@ def screen_to_world(mx, my, cam_x, cam_y, tile_size):
     wy = cam_y + my / tile_size
     return wx, wy
 
+def stats_event(world, reason="event"):
+    lg = getattr(world, "logger", None)
+    if lg is None:
+        return
+    tick = int(getattr(world, "tick", 0))
+    lg.request_snapshot(tick, reason)
 
 # ==== DNA helpers (from DNAtester, adapted) =====================
 
@@ -511,7 +557,7 @@ class FoodGeyser:
             # jitter move
             s[0] += random.uniform(-0.7, 0.7)
             s[1] += random.uniform(-0.7, 0.7)
-            self._clamp_source_inside(s)
+            self._clamp_source_inside(s)  # Ensure sources stay within geyser radius
 
             # spawn food near source
             for _ in range(self.spawn_per_source):
@@ -535,7 +581,11 @@ class FoodGeyser:
 # ======================
 
 class Critter:
+    _next_uid = 1
+    
     def __init__(self, x, y, species_id, dna):
+        self.uid = Critter._next_uid
+        Critter._next_uid += 1
         # grid position (tile coords)
         self.x = int(x)
         self.y = int(y)
@@ -602,6 +652,10 @@ class Critter:
 
         # death flag (for removal from world)
         self.dead = False
+    
+    def debug_label(self):
+        """Short identifier for debug logs."""
+        return f"S{self.species_id}ID{self.uid}"
 
     # -------- movement helpers --------
 
@@ -696,7 +750,7 @@ class Critter:
         # convert energy to carcass "food units" for the grid
         carcass_units = max(
             1,
-            int(round(energy_value / CRITTER_ENERGY_PER_FOOD_UNIT))
+            int(round(energy_value))
         )
 
         world.spawn_carcass_patch(self.x, self.y,
@@ -775,8 +829,6 @@ class Critter:
         self.energy -= loss
         if self.energy < 0.0:
             self.energy = 0.0
-        if self.energy > self.energy_max:
-            self.energy = self.energy_max
 
     def _expected_energy_to_reach(self, dist_tiles: int) -> float:
         """
@@ -961,8 +1013,9 @@ class Critter:
 
         # Add energy to critter
         self.energy += best_gain
-        if self.energy > self.energy_max:
-            self.energy = self.energy_max
+        max_over = self.energy_max * CRITTER_HUNGER_OVEREAT_MULT
+        if self.energy > max_over:
+            self.energy = max_over
 
     # -------- hunting logic (other critters as food) --------
 
@@ -1137,10 +1190,8 @@ class Critter:
         # If we're on the target tile, eat instead of moving
         if self.x == tx and self.y == ty:
             self._eat_at_current_tile(world)
-            # If basically full or food gone, forget this target;
-            # state switch back to IDLE is handled in update() based on energy.
-            if self.energy >= self.energy_max * 0.99:
-                self.food_target = None
+            # Whether we stay HUNGRY / switch to IDLE / BREED is handled in update()
+            # based on energy thresholds; here we just eat.
             return False
 
         # Not there yet -> move toward food tile
@@ -1175,6 +1226,13 @@ class Critter:
         dist = max(abs(dx), abs(dy))
 
         if dist == 0:
+
+            if DEBUG_LOG_EVENTS:
+                print(
+                    f"[Killed] {self.debug_label()} killed {prey.debug_label()} "
+                    f"at ({prey.x},{prey.y})"
+                )
+            
             # caught prey
             full_energy = prey.energy_max
 
@@ -1191,6 +1249,7 @@ class Critter:
 
             # mark prey dead; world will remove it after the update loop
             prey.dead = True
+            stats_event(world, "death")
 
             # we now have carcass where prey was; switch back to HUNGRY
             self.hunt_target = None
@@ -1299,10 +1358,28 @@ class Critter:
         Actually spawn babies and apply cooldown & energy cost.
         Called when we are standing on the same tile as mate.
         """
-        # number of babies: based on average Babies stat, capped
-        avg_babies_stat = 0.5 * (self.babies + mate.babies)
-        max_n = CRITTER_MAX_BABIES_PER_EVENT
-        num_babies = max(1, int(round(1 + avg_babies_stat * (max_n - 1))))
+        # number of babies: average Babies stat (0..1),
+        # scaled by CRITTER_MAX_BABIES_PER_EVENT, plus fuzziness
+        avg_babies_stat = 0.5 * (self.babies + mate.babies)  # 0..1
+        max_n = CRITTER_MAX_BABIES_PER_EVENT                  # e.g. 10
+
+        # base expected litter size
+        base = avg_babies_stat * max_n
+
+        # add fuzziness in [-0.5, +0.5]
+        fuzz = random.uniform(-0.5, 0.5)
+        raw_babies = base + fuzz
+
+        # round to nearest int, allow 0, clamp to [0, max_n]
+        num_babies = int(round(raw_babies))
+        num_babies = clamp(num_babies, 0, max_n)
+
+        if DEBUG_LOG_EVENTS:
+            print(
+                f"[Bred] {self.debug_label()} and {mate.debug_label()} "
+                f"bred -> {num_babies} babies "
+                f"(avg={avg_babies_stat:.2f}, base={base:.2f}, fuzz={fuzz:.2f})"
+            )
 
         for _ in range(num_babies):
             dna = self._make_offspring_dna(mate)
@@ -1317,10 +1394,12 @@ class Critter:
         self.next_breed_age = self.age + self.breed_interval
         mate.next_breed_age = mate.age + mate.breed_interval
 
-        # energy cost of breeding – scaled by babies stat a bit
+        # energy cost of breeding – you can leave this as-is
         cost_frac = 0.25 + 0.25 * avg_babies_stat  # 25–50% of current energy
         self.energy *= (1.0 - cost_frac * 0.5)
         mate.energy *= (1.0 - cost_frac * 0.5)
+        stats_event(world, "birth")
+
 
     def _update_breed(self, world):
         """
@@ -1355,7 +1434,7 @@ class Critter:
         if dist == 0:
             # On same tile -> spawn babies
             # To avoid double-spawn, only let the "lower id" partner perform it
-            if id(self) < id(mate):
+            if self.uid < mate.uid:
                 self._do_breed_with(mate, world)
 
             # both go back to non-breeding states
@@ -1389,8 +1468,7 @@ class Critter:
           - check for predators and possibly FLEE
           - run behaviour for current state
           - apply energy loss
-          - energy-based state transitions
-          - possibly enter BREED if safe & ready
+          - energy-based state transitions (hunger / idle / breeding)
         """
         if self.dead:
             return
@@ -1399,6 +1477,11 @@ class Critter:
         self.age += 1
         if self.age >= getattr(self, "max_age", CRITTER_MAX_AGE):
             # die of old age: drop 25% of full-energy as carcass
+            if DEBUG_LOG_EVENTS:
+                print(
+                    f"[Old Age] {self.debug_label()} Died of old age "
+                    f"at ({self.x},{self.y}), age={self.age}"
+                )
             full_energy = self.energy_max * 0.25
             carcass_units = max(
                 1, int(round(full_energy / CRITTER_ENERGY_PER_FOOD_UNIT))
@@ -1409,7 +1492,12 @@ class Critter:
                 radius=1
             )
             self.dead = True
+            stats_event(world, "death")
             return
+
+        # Thresholds for hunger logic (fractions of max energy)
+        hungry_enter_frac = 1.0 / CRITTER_HUNGER_OVEREAT_MULT  # e.g. 0.8 if mult = 1.25
+        hungry_exit_frac  = 1.0                                # must get back to "full"
 
         # --- Threat detection: self-preservation comes first ---
         predator = self._scan_threats(world)
@@ -1421,12 +1509,15 @@ class Critter:
             self.state = "FLEE"
             self.flee_from = predator
         else:
-            # No visible predator; if we were fleeing, drop back to normal
+            # No visible predator; if we were fleeing, drop back to hunger/idle
             if self.state == "FLEE":
                 self.flee_from = None
-                if self.energy < self.energy_max * 0.999:
+                energy_frac_now = self.energy / self.energy_max if self.energy_max > 0 else 0.0
+                if energy_frac_now < hungry_enter_frac:
                     self.state = "HUNGRY"
+                    self.food_target = None
                 else:
+                    # Let energy logic below decide if we go IDLE or BREED
                     self.state = "IDLE"
 
         moved = False
@@ -1448,21 +1539,61 @@ class Critter:
         # --- Apply energy drain AFTER behaviour ---
         self._apply_energy_loss(moved)
 
+        # --- Starvation: die if energy depleted ---
+        if self.energy <= 0.0:
+            if DEBUG_LOG_EVENTS:
+                print(
+                    f"[Starved] {self.debug_label()} starved to death "
+                    f"at ({self.x},{self.y}), age={self.age}"
+                )
+            # spawn a small carcass (10% of full energy) so others can scavenge
+            stats_event(world, "starve")
+            energy_value = 0.10 * self.energy_max
+            carcass_units = max(
+                1,
+                int(round(energy_value / CRITTER_ENERGY_PER_FOOD_UNIT))
+            )
+
+            world.spawn_carcass_patch(self.x, self.y,
+                                      total_energy=carcass_units,
+                                      radius=1)
+            self.dead = True
+            return
+
         # --- Energy-based transitions (don't override FLEE) ---
         if self.state != "FLEE":
-            if self.energy < self.energy_max * 0.999:
+            energy_frac = self.energy / self.energy_max if self.energy_max > 0 else 0.0
+
+            # 1) If we're relaxing (IDLE/BREED) and drop below the "hungry" level,
+            #    go into HUNGRY and forget any breeding plans.
+            if energy_frac < hungry_enter_frac:
                 if self.state in ("IDLE", "BREED"):
                     self.state = "HUNGRY"
                     self.food_target = None
                     self.breeding_with = None
-            else:
-                if self.state == "HUNGRY":
-                    self.state = "IDLE"
-                    self.food_target = None
-                # if we're in HUNT and somehow become full, we still finish the hunt
 
-            # --- Try to start breeding if we're in a good spot ---
-            if self.state == "IDLE" and self._can_attempt_breed():
+            # 2) If we're actively eating (HUNGRY/HUNT) and reach the "full" level,
+            #    stop focusing on food and either idle or breed.
+            elif self.state in ("HUNGRY", "HUNT") and energy_frac >= hungry_exit_frac:
+                self.food_target = None
+                self.hunt_target = None
+
+                # Either idle or immediately go into BREED if we're ready
+                if self._can_attempt_breed():
+                    mate, dist = self._scan_mates(world)
+                    if mate is not None:
+                        self.state = "BREED"
+                        self.breeding_with = mate
+                        if mate.state == "IDLE" and mate._can_attempt_breed():
+                            mate.state = "BREED"
+                            mate.breeding_with = self
+                    else:
+                        self.state = "IDLE"
+                else:
+                    self.state = "IDLE"
+
+            # 3) If we're just idling and nicely full, we can *start* breeding.
+            elif self.state == "IDLE" and self._can_attempt_breed():
                 mate, dist = self._scan_mates(world)
                 if mate is not None:
                     self.state = "BREED"
@@ -1473,16 +1604,9 @@ class Critter:
 
     # -------- drawing helper --------
 
-    def get_color(self):
-        """Color based on diet DNA: meat/grass/insects → R/G/B."""
-        meat = self.dna["meat"]
-        grass = self.dna["grass"]
-        insects = self.dna["insects"]
-
-        r = int(50 + 205 * meat)
-        g = int(50 + 205 * grass)
-        b = int(50 + 205 * insects)
-        return (r, g, b)
+def get_color(self):
+    """Species-based color (matches graphs/stats)."""
+    return species_color(getattr(self, "species_id", 0))
 
 # ======================
 # World
@@ -1700,90 +1824,238 @@ class World:
 
             self.critters.append(critter)
 
+class WorldLogger:
+    """
+    Event-driven stats logger.
+    - Records snapshots ONLY when requested (birth / death / starve / kill)
+    - X-axis uses simulation ticks (world.tick), not render frames
+    - "Start" DNA is locked to the first-ever snapshot for that species (won't drift when history drops)
+    """
+
+    def __init__(self, history_len=300):
+        self.history_len = max(2, int(history_len))
+        self.reset()
+
+    def reset(self):
+        # store sim ticks (not frames)
+        self.frames = deque(maxlen=self.history_len)               # tick history
+        self.food_history = deque(maxlen=self.history_len)         # (grass, insects, carcass)
+        self.species_count_history = deque(maxlen=self.history_len)# {sid: count}
+        self.species_dna_history = deque(maxlen=self.history_len)  # {sid: {dna_key: avg}}
+
+        # locked "first ever" DNA per species
+        self.species_first_dna = {}
+
+        # pending snapshot request
+        self._pending_tick = None
+        self._pending_reasons = set()
+
+    def request_snapshot(self, tick_idx, reason="event"):
+        """Ask to record a snapshot at this sim tick (will flush after world.update())."""
+        try:
+            tick_idx = int(tick_idx)
+        except Exception:
+            tick_idx = 0
+
+        # Only keep the newest pending tick (normally same tick repeatedly)
+        if self._pending_tick is None or tick_idx > self._pending_tick:
+            self._pending_tick = tick_idx
+            self._pending_reasons = set()
+
+        if reason:
+            self._pending_reasons.add(str(reason))
+
+    def flush_if_due(self, world, current_tick):
+        """Call this once per sim tick AFTER world.update()."""
+        if self._pending_tick is None:
+            return
+
+        try:
+            current_tick = int(current_tick)
+        except Exception:
+            current_tick = 0
+
+        # If we've reached/passed the requested tick, snapshot now
+        if current_tick >= self._pending_tick:
+            self.census(world, self._pending_tick)
+            self._pending_tick = None
+            self._pending_reasons = set()
+
+    def census(self, world, tick_idx):
+        """Record one snapshot of world state."""
+        # --- food totals ---
+        def grid_sum(g):
+            try:
+                return int(sum(sum(row) for row in g))
+            except Exception:
+                return 0
+
+        grass   = grid_sum(getattr(world, "grass_energy", []))
+        insects = grid_sum(getattr(world, "insect_energy", []))
+        carcass = grid_sum(getattr(world, "carcass_energy", []))
+
+        # --- species counts + DNA averages ---
+        counts = {}
+        dna_sums = {}   # sid -> {k: sum}
+        dna_n = {}      # sid -> n
+
+        critters = getattr(world, "critters", [])
+        for c in critters:
+            if getattr(c, "dead", False):
+                continue
+
+            sid = int(getattr(c, "species_id", 0))
+            counts[sid] = counts.get(sid, 0) + 1
+
+            cdna = getattr(c, "dna", None) or {}
+
+            if sid not in dna_sums:
+                dna_sums[sid] = {k: 0.0 for k in DNA_KEYS}
+                dna_n[sid] = 0
+
+            for k in DNA_KEYS:
+                dna_sums[sid][k] += float(cdna.get(k, 0.0))
+            dna_n[sid] += 1
+
+        dna_avgs = {}
+        for sid, n in dna_n.items():
+            if n <= 0:
+                continue
+            avg = {k: (dna_sums[sid][k] / float(n)) for k in DNA_KEYS}
+            dna_avgs[sid] = avg
+
+            # lock in first-ever DNA for this species (does not drift with history window)
+            if sid not in self.species_first_dna:
+                self.species_first_dna[sid] = dict(avg)
+
+        # --- append histories (aligned by index) ---
+        self.frames.append(int(tick_idx))
+        self.food_history.append((grass, insects, carcass))
+        self.species_count_history.append(counts)
+        self.species_dna_history.append(dna_avgs)
+
+    # Compatibility helpers used by some stats-screen versions
+    def latest_food(self):
+        return self.food_history[-1] if self.food_history else (0, 0, 0)
+
+    def latest_counts(self):
+        return self.species_count_history[-1] if self.species_count_history else {}
+
+    def first_and_last_dna(self, species_id):
+        """
+        Returns (start_dna, now_dna).
+        If we only have 1 snapshot, start==now (so you ALWAYS see start/now).
+        """
+        sid = int(species_id)
+
+        now = None
+        for snap in reversed(self.species_dna_history):
+            if isinstance(snap, dict) and sid in snap:
+                now = snap[sid]
+                break
+
+        if now is None:
+            return (None, None)
+
+        start = self.species_first_dna.get(sid, now)
+        return (start, now)
+
 # ======================
 # Drawing
 # ======================
 
 def draw_food_overlay(screen, world, cam_x, cam_y, tile_size):
-    tiles_x = SCREEN_WIDTH // tile_size + 2
-    tiles_y = SCREEN_HEIGHT // tile_size + 2
+    import pygame
+    import math
+
+    if tile_size <= 0:
+        return
+
+    target_px = int(globals().get("FOOD_OVERLAY_TARGET_PX", 4))
+    max_block = int(globals().get("FOOD_OVERLAY_MAX_BLOCK", 64))
+    snap_blocks = bool(globals().get("FOOD_OVERLAY_SNAP_BLOCKS", True))
+
+    # How many world-cells per drawn rect (block)
+    # We aim for each rect to be ~target_px pixels wide on screen.
+    block_world = 1
+    if tile_size < target_px:
+        block_world = int(math.ceil(target_px / float(tile_size)))
+        block_world = max(1, min(max_block, block_world))
+
+    step_px = tile_size * block_world
+    if step_px <= 0:
+        return
+
+    # Visible blocks on screen
+    tiles_x = SCREEN_WIDTH // step_px + 2
+    tiles_y = SCREEN_HEIGHT // step_px + 2
 
     start_x = int(cam_x)
     start_y = int(cam_y)
 
-    for sx in range(tiles_x):
-        wx = start_x + sx
-        if wx < 0 or wx >= world.w:
-            continue
+    # Optional: snap block grid to reduce shimmering as you pan
+    if snap_blocks and block_world > 1:
+        start_x = (start_x // block_world) * block_world
+        start_y = (start_y // block_world) * block_world
 
-        row_g = world.grass_energy[wx]
-        row_i = world.insect_energy[wx]
-        row_c = world.carcass_energy[wx]
+    inv_gmax = 1.0 / float(max(1, world.GRASS_MAX))
+    inv_imax = 1.0 / float(max(1, world.INSECT_MAX))
+    inv_cmax = 1.0 / float(max(1, world.CARCASS_MAX))
 
-        for sy in range(tiles_y):
-            wy = start_y + sy
-            if wy < 0 or wy >= world.h:
+    for bx in range(tiles_x):
+        wx0 = start_x + bx * block_world
+        if wx0 >= world.w:
+            break
+        wx1 = min(world.w, wx0 + block_world)
+
+        for by in range(tiles_y):
+            wy0 = start_y + by * block_world
+            if wy0 >= world.h:
+                break
+            wy1 = min(world.h, wy0 + block_world)
+
+            g_sum = 0
+            i_sum = 0
+            c_sum = 0
+
+            # Sum the block (add up cells)
+            for wx in range(wx0, wx1):
+                row_g = world.grass_energy[wx]
+                row_i = world.insect_energy[wx]
+                row_c = world.carcass_energy[wx]
+                for wy in range(wy0, wy1):
+                    g_sum += row_g[wy]
+                    i_sum += row_i[wy]
+                    c_sum += row_c[wy]
+
+            if g_sum == 0 and i_sum == 0 and c_sum == 0:
                 continue
 
-            g = row_g[wy]
-            i = row_i[wy]
-            c = row_c[wy]
-
-            # nothing here → skip drawing
-            if g == 0 and i == 0 and c == 0:
+            area = (wx1 - wx0) * (wy1 - wy0)
+            if area <= 0:
                 continue
 
-            # --- choose color based on which food is present ---
+            # Use average-per-cell so brightness is comparable to single-cell brightness
+            g_avg = g_sum / float(area)
+            i_avg = i_sum / float(area)
+            c_avg = c_sum / float(area)
 
-            if c > 0:
-                # Carcass: dark red → bright red
-                c_norm = c / world.CARCASS_MAX if world.CARCASS_MAX else 0.0
-                c_norm = max(0.0, min(1.0, c_norm))
+            g_norm = max(0.0, min(1.0, g_avg * inv_gmax))
+            i_norm = max(0.0, min(1.0, i_avg * inv_imax))
+            c_norm = max(0.0, min(1.0, c_avg * inv_cmax))
 
-                # dark red ~ (60, 10, 10) → bright red ~ (255, 40, 40)
-                r = int(60 + 195 * c_norm)
-                gcol = int(10 + 30 * c_norm)
-                b = int(10 + 30 * c_norm)
+            g_int = int(255 * g_norm)
+            i_int = int(255 * i_norm)
+            c_int = int(255 * c_norm)
 
-            else:
-                # Grass / insects: blend two contributions on top of a dark base
-                g_norm = g / world.GRASS_MAX if world.GRASS_MAX else 0.0
-                i_norm = i / world.INSECT_MAX if world.INSECT_MAX else 0.0
-                g_norm = max(0.0, min(1.0, g_norm))
-                i_norm = max(0.0, min(1.0, i_norm))
+            # grass -> green, insects -> yellow, carcass -> red (same vibe as your current version)
+            r = min(255, c_int + i_int)
+            gcol = min(255, g_int + i_int)
+            color = (r, gcol, 0)
 
-                # Base background
-                base_r, base_g, base_b = 10, 10, 10
-
-                # Grass contribution: dark green -> bright green
-                # low grass:  (10, 50, 10)
-                # high grass: (10, 220, 10)
-                grass_r = 0
-                grass_g = int(50 + 170 * g_norm)
-                grass_b = 0
-
-                # Insect contribution: dark yellow -> bright yellow
-                # low insects:  (50, 50, 5)
-                # high insects: (220, 220, 30)
-                insect_r = int(50 + 170 * i_norm)
-                insect_g = int(50 + 170 * i_norm)
-                insect_b = int(5 + 25 * i_norm)
-
-                r = base_r + grass_r + insect_r
-                gcol = base_g + grass_g + insect_g
-                b = base_b + grass_b + insect_b
-
-            # clamp to valid color range
-            r = max(0, min(255, r))
-            gcol = max(0, min(255, gcol))
-            b = max(0, min(255, b))
-
-            color = (r, gcol, b)
-
-            px = int((wx - cam_x) * tile_size)
-            py = int((wy - cam_y) * tile_size)
-
-            pygame.draw.rect(screen, color, (px, py, tile_size, tile_size))
+            px = int((wx0 - cam_x) * tile_size)
+            py = int((wy0 - cam_y) * tile_size)
+            pygame.draw.rect(screen, color, (px, py, step_px, step_px))
 
 def draw_geysers(screen, world, cam_x, cam_y, tile_size, selected=None):
     for g in world.geysers:
@@ -1830,13 +2102,20 @@ def draw_critters(screen, world, cam_x, cam_y, tile_size, selected=None):
 
         px = int((c.x - cam_x) * tile_size)
         py = int((c.y - cam_y) * tile_size)
+        sizeF = c.stats.get("sizeF", 1.0/3.0)
 
         if px < -tile_size or py < -tile_size or px > SCREEN_WIDTH or py > SCREEN_HEIGHT:
             continue
 
         center = (px + tile_size // 2, py + tile_size // 2)
-        color = c.get_color()
-        radius = max(3, tile_size // 2)
+        color_fn = getattr(c, "get_color", None)
+        if callable(color_fn):
+            color = color_fn()
+        else:
+            color = species_color(getattr(c, "species_id", 0))
+        min_r = max(2, int(tile_size * 0.25))
+        max_r = max(min_r + 1, int(tile_size * 0.90))
+        radius = int(min_r + (max_r - min_r) * sizeF)
 
         pygame.draw.circle(screen, color, center, radius)
 
@@ -1865,6 +2144,50 @@ def draw_context_menu(screen, font, menu_pos):
         text_surf = font.render(label, True, (230, 230, 240))
         screen.blit(text_surf, (rect.x + 4, rect.y + 4))
 
+def draw_world_border(screen, world, cam_x, cam_y, tile_size):
+    # only show when zoomed out (optional)
+    show_leq = int(globals().get("WORLD_BORDER_SHOW_AT_TILESIZE_LEQ", 10))
+    if tile_size > show_leq:
+        return
+
+    col = globals().get("WORLD_BORDER_COLOR", (210, 210, 235))
+    width = max(1, int(globals().get("WORLD_BORDER_WIDTH", 2)))
+    if tile_size <= 3:
+        width = max(width, 2)  # keep it visible when super zoomed out
+
+    # World bounds in screen pixels
+    left   = int((0 - cam_x) * tile_size)
+    top    = int((0 - cam_y) * tile_size)
+    right  = int((world.w - cam_x) * tile_size)
+    bottom = int((world.h - cam_y) * tile_size)
+
+    pad = 2  # small leeway for visibility checks
+
+    # top / bottom edges
+    if -pad <= top <= SCREEN_HEIGHT + pad:
+        pygame.draw.line(screen, col, (left, top), (right, top), width)
+    if -pad <= bottom <= SCREEN_HEIGHT + pad:
+        pygame.draw.line(screen, col, (left, bottom), (right, bottom), width)
+
+    # left / right edges
+    if -pad <= left <= SCREEN_WIDTH + pad:
+        pygame.draw.line(screen, col, (left, top), (left, bottom), width)
+    if -pad <= right <= SCREEN_WIDTH + pad:
+        pygame.draw.line(screen, col, (right, top), (right, bottom), width)
+
+    # corner ticks (nice when the world is smaller than the screen)
+    corner = max(8, int(tile_size * 0.8))
+    pygame.draw.line(screen, col, (left, top), (left + corner, top), width)
+    pygame.draw.line(screen, col, (left, top), (left, top + corner), width)
+
+    pygame.draw.line(screen, col, (right, top), (right - corner, top), width)
+    pygame.draw.line(screen, col, (right, top), (right, top + corner), width)
+
+    pygame.draw.line(screen, col, (left, bottom), (left + corner, bottom), width)
+    pygame.draw.line(screen, col, (left, bottom), (left, bottom - corner), width)
+
+    pygame.draw.line(screen, col, (right, bottom), (right - corner, bottom), width)
+    pygame.draw.line(screen, col, (right, bottom), (right, bottom - corner), width)
 # ======================
 # Critter spawn panel UI
 # ======================
@@ -1964,16 +2287,524 @@ def draw_critter_panel(screen, font, dna_values, count_value):
     ca_surf = font.render("Cancel", True, (255, 230, 230))
     screen.blit(ca_surf, (cancel_rect.x + 15, cancel_rect.y + 5))
 
+def species_color(species_id: int):
+    """Stable color per species, looping through SPECIES_COLOR_PALETTE."""
+    if not SPECIES_COLOR_PALETTE:
+        return (200, 200, 200)
+    sid = int(species_id)
+    idx = (sid - 1) % len(SPECIES_COLOR_PALETTE) if sid > 0 else 0
+    return SPECIES_COLOR_PALETTE[idx]
+
+def _species_color(species_id: int):
+    return species_color(species_id)
+
+def get_stats_layout():
+    pad = 16
+    right_w = 280
+
+    graph_x = pad
+    graph_y = 58
+    graph_w = max(220, SCREEN_WIDTH - right_w - pad * 3)
+    graph_h = 330
+
+    right_x = graph_x + graph_w + pad
+    right_y = graph_y
+
+    dna_x = graph_x
+    dna_y = graph_y + graph_h + pad
+    dna_w = graph_w
+    dna_h = max(170, SCREEN_HEIGHT - dna_y - 50)
+
+    dna_panel_rect = pygame.Rect(dna_x, dna_y, dna_w, dna_h)
+    prev_rect = pygame.Rect(dna_x + 10, dna_y + 10, 38, 24)
+    next_rect = pygame.Rect(dna_x + dna_w - 48, dna_y + 10, 38, 24)
+
+    return {
+        "pad": pad,
+        "right_w": right_w,
+        "graph": pygame.Rect(graph_x, graph_y, graph_w, graph_h),
+        "right": pygame.Rect(right_x, right_y, right_w, graph_h),
+        "dna_panel": dna_panel_rect,
+        "prev_btn": prev_rect,
+        "next_btn": next_rect,
+    }
+
+
+def update_stats_species_list(logger, stats_state):
+    # all species that ever appeared in history
+    ids = set()
+    for snap in logger.species_count_history:
+        ids.update(snap.keys())
+    ids = sorted(ids)
+
+    stats_state["species_ids"] = ids
+    if stats_state.get("selected_idx", 0) >= len(ids):
+        stats_state["selected_idx"] = max(0, len(ids) - 1)
+
+
+def handle_stats_click(mx, my, logger, stats_state):
+    layout = get_stats_layout()
+    prev_rect = layout["prev_btn"]
+    next_rect = layout["next_btn"]
+
+    update_stats_species_list(logger, stats_state)
+    ids = stats_state.get("species_ids", [])
+    if not ids:
+        return False
+
+    if prev_rect.collidepoint(mx, my):
+        stats_state["selected_idx"] = (stats_state.get("selected_idx", 0) - 1) % len(ids)
+        return True
+
+    if next_rect.collidepoint(mx, my):
+        stats_state["selected_idx"] = (stats_state.get("selected_idx", 0) + 1) % len(ids)
+        return True
+
+    return False
+
+
+def _bary_point(A, B, C, a, b, c):
+    # expects a+b+c ~= 1
+    x = a * A[0] + b * B[0] + c * C[0]
+    y = a * A[1] + b * B[1] + c * C[1]
+    return (int(x), int(y))
+
+
+def draw_dna_triangle(screen, font, rect, title, labels3, start3, now3, species_color):
+    # panel bg
+    pygame.draw.rect(screen, (12, 12, 18), rect)
+    pygame.draw.rect(screen, (110, 110, 150), rect, 1)
+
+    # title
+    t = font.render(title, True, (220, 220, 255))
+    screen.blit(t, (rect.x + 8, rect.y + 6))
+
+    # triangle area inside rect
+    margin = 18
+    top_y = rect.y + 28
+    tri = pygame.Rect(rect.x + margin, top_y, rect.w - margin * 2, rect.h - (top_y - rect.y) - margin)
+
+    # vertices (equilateral-ish)
+    A = (tri.centerx, tri.y + 4)                  # top
+    B = (tri.x + 4, tri.bottom - 4)               # bottom-left
+    C = (tri.right - 4, tri.bottom - 4)           # bottom-right
+
+    # outline
+    pygame.draw.polygon(screen, (160, 160, 200), [A, B, C], 1)
+
+    # labels at corners
+    la = font.render(labels3[0], True, (200, 200, 230))
+    lb = font.render(labels3[1], True, (200, 200, 230))
+    lc = font.render(labels3[2], True, (200, 200, 230))
+    screen.blit(la, (A[0] - la.get_width() // 2, A[1] - 18))
+    screen.blit(lb, (B[0] - 6, B[1] + 2))
+    screen.blit(lc, (C[0] - lc.get_width() + 6, C[1] + 2))
+
+    # normalize defensively
+    def norm3(v):
+        s = (v[0] + v[1] + v[2])
+        if s <= 1e-9:
+            return (1/3, 1/3, 1/3)
+        return (v[0]/s, v[1]/s, v[2]/s)
+
+    sA, sB, sC = norm3(start3)
+    nA, nB, nC = norm3(now3)
+
+    p_start = _bary_point(A, B, C, sA, sB, sC)
+    p_now   = _bary_point(A, B, C, nA, nB, nC)
+
+    # colors
+    start_col = (species_color[0] // 2, species_color[1] // 2, species_color[2] // 2)
+    now_col = species_color
+
+    # line from start -> now
+    pygame.draw.line(screen, now_col, p_start, p_now, 2)
+
+    # dots
+    pygame.draw.circle(screen, start_col, p_start, 4)
+    pygame.draw.circle(screen, now_col, p_now, 5)
+
+    # legend
+    lx = rect.x + 8
+    ly = rect.bottom - 20
+    screen.blit(font.render("Start", True, start_col), (lx, ly))
+    screen.blit(font.render("Now", True, now_col), (lx + 70, ly))
+
+def draw_stats_screen(screen, world, logger, stats_state, font, font_big):
+    import pygame
+    import math
+
+    # -----------------------------
+    # globals with safe defaults
+    # -----------------------------
+    census_every = globals().get("STATS_CENSUS_EVERY_TICKS",
+                    globals().get("STATS_CENSUS_EVERY_FRAMES", 30))
+    history_cap = globals().get("STATS_GRAPH_HISTORY", 300)
+    max_species_listed = globals().get("STATS_MAX_SPECIES_LISTED", 18)
+    scroll_speed = globals().get("STATS_SCROLL_SPEED", 50)
+
+    # scroll state
+    scroll_y = int(stats_state.get("scroll_y", 0))
+
+    # -----------------------------
+    # backdrop
+    # -----------------------------
+    overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 210))
+    screen.blit(overlay, (0, 0))
+    pad = 16
+    right_w = 280
+
+    graph_x = pad
+    graph_y = 58
+    graph_w = max(220, SCREEN_WIDTH - right_w - pad * 3)
+    graph_h = 330
+
+    dna_x = graph_x
+    dna_y = graph_y + graph_h + pad
+    dna_w = graph_w
+    dna_h = max(170, SCREEN_HEIGHT - dna_y - 244)
+    dna_panel = pygame.Rect(dna_x, dna_y, dna_w, dna_h)
+
+    right_x = graph_x + graph_w + pad
+    right_y = graph_y
+    right_h = dna_panel.bottom - graph_y
+    right_panel = pygame.Rect(right_x, right_y, right_w, right_h)
+
+    # extra section BELOW dna panel (this is what you scroll down to see later)
+    extra_y = dna_panel.bottom + pad
+    extra_h = 280
+    extra_panel = pygame.Rect(graph_x, extra_y, graph_w + pad + right_w, extra_h)
+
+    content_h = extra_panel.bottom + pad + 60
+    max_scroll = max(0, content_h - SCREEN_HEIGHT)
+    scroll_y = clamp(scroll_y, 0, max_scroll)
+    stats_state["scroll_y"] = scroll_y
+    stats_state["max_scroll"] = max_scroll
+    stats_state["scroll_speed"] = scroll_speed
+
+    # we draw everything onto a tall surface, then blit a viewport
+    content = pygame.Surface((SCREEN_WIDTH, content_h), pygame.SRCALPHA)
+    content.fill((0, 0, 0, 0))
+
+    # title is fixed on screen (not scrolling)
+    title = font_big.render("STATS", True, (240, 240, 255))
+    screen.blit(title, (18, 14))
+
+    # -----------------------------
+    # helpers
+    # -----------------------------
+    def get_species_color(sid: int):
+        fn = globals().get("_species_color") or globals().get("species_color")
+        if callable(fn):
+            return fn(sid)
+        # deterministic fallback
+        sid = int(sid)
+        return (30 + (sid * 97) % 200, 30 + (sid * 57) % 200, 30 + (sid * 23) % 200)
+
+    def draw_button(surf, rect, label, enabled=True):
+        bg = (30, 30, 42) if enabled else (18, 18, 25)
+        fg = (240, 240, 255) if enabled else (120, 120, 140)
+        pygame.draw.rect(surf, bg, rect)
+        pygame.draw.rect(surf, (160, 160, 200), rect, 1)
+        t = font.render(label, True, fg)
+        surf.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
+
+    def triangle_point(rect, top_w, left_w, right_w):
+        # vertices
+        top = (rect.centerx, rect.y + 18)
+        left = (rect.x + 18, rect.bottom - 26)
+        right = (rect.right - 18, rect.bottom - 26)
+        # weighted barycentric mix
+        x = top[0] * top_w + left[0] * left_w + right[0] * right_w
+        y = top[1] * top_w + left[1] * left_w + right[1] * right_w
+        return (int(x), int(y)), top, left, right
+
+    def draw_dna_triangle(surf, rect, title_text, keys_top_left_right, labels_top_left_right,
+                         start_dna, now_dna, col_now):
+        # panel
+        pygame.draw.rect(surf, (10, 10, 16), rect)
+        pygame.draw.rect(surf, (110, 110, 150), rect, 1)
+
+        # title
+        surf.blit(font.render(title_text, True, (220, 220, 240)), (rect.x + 8, rect.y + 6))
+
+        # triangle
+        tri_rect = pygame.Rect(rect.x + 8, rect.y + 26, rect.w - 16, rect.h - 54)
+
+        # fetch weights (each group sums to 1, but be safe)
+        kt, kl, kr = keys_top_left_right
+        st = float(start_dna.get(kt, 0.0))
+        sl = float(start_dna.get(kl, 0.0))
+        sr = float(start_dna.get(kr, 0.0))
+        nt = float(now_dna.get(kt, 0.0))
+        nl = float(now_dna.get(kl, 0.0))
+        nr = float(now_dna.get(kr, 0.0))
+
+        # normalize defensively
+        ssum = max(1e-6, st + sl + sr)
+        nsum = max(1e-6, nt + nl + nr)
+        st, sl, sr = st / ssum, sl / ssum, sr / ssum
+        nt, nl, nr = nt / nsum, nl / nsum, nr / nsum
+
+        p_start, top, left, right = triangle_point(tri_rect, st, sl, sr)
+        p_now, _, _, _ = triangle_point(tri_rect, nt, nl, nr)
+
+        # draw outline
+        pygame.draw.polygon(surf, (235, 235, 255), [top, right, left], 1)
+
+        # labels
+        lab_top, lab_left, lab_right = labels_top_left_right
+        surf.blit(font.render(lab_top, True, (200, 200, 220)),
+                  (top[0] - font.size(lab_top)[0] // 2, top[1] - 18))
+        surf.blit(font.render(lab_left, True, (200, 200, 220)),
+                  (left[0] - font.size(lab_left)[0] // 2 + 15, left[1] + 6))
+        surf.blit(font.render(lab_right, True, (200, 200, 220)),
+                  (right[0] - font.size(lab_right)[0] // 2 - 10, right[1] + 6))
+
+        # start->now
+        start_col = (170, 170, 190)
+        now_col = col_now
+
+        pygame.draw.line(surf, now_col, p_start, p_now, 2)
+        pygame.draw.circle(surf, start_col, p_start, 4)
+        pygame.draw.circle(surf, now_col, p_now, 5)
+
+        # legend
+        lx = rect.x + 150
+        ly = rect.bottom - 20
+        surf.blit(font.render("Start", True, start_col), (lx, ly))
+        surf.blit(font.render("Now", True, now_col), (lx + 70, ly))
+
+    # -----------------------------
+    # gather species list from history
+    # -----------------------------
+    species_ids = set()
+    count_hist = getattr(logger, "species_count_history", [])
+    for snap in count_hist:
+        if isinstance(snap, dict):
+            species_ids.update(snap.keys())
+    species_ids = sorted(species_ids)
+    stats_state["species_ids"] = species_ids
+
+    if "selected_idx" not in stats_state:
+        stats_state["selected_idx"] = 0
+    if stats_state["selected_idx"] >= len(species_ids):
+        stats_state["selected_idx"] = max(0, len(species_ids) - 1)
+
+    selected_species = species_ids[stats_state["selected_idx"]] if species_ids else None
+    stats_state["selected_species"] = selected_species
+
+    # -----------------------------
+    # Population Graph
+    # -----------------------------
+    pygame.draw.rect(content, (12, 12, 18), (graph_x, graph_y, graph_w, graph_h))
+    pygame.draw.rect(content, (110, 110, 150), (graph_x, graph_y, graph_w, graph_h), 1)
+    content.blit(font.render("Species Population (history)", True, (220, 220, 240)),
+                 (graph_x + 8, graph_y + 6))
+
+    inner = pygame.Rect(graph_x + 10, graph_y + 26, graph_w - 20, graph_h - 36)
+
+    # find max y across all species
+    max_count = 1
+    for snap in count_hist:
+        if not isinstance(snap, dict):
+            continue
+        for sid in species_ids:
+            max_count = max(max_count, int(snap.get(sid, 0)))
+
+    n = len(count_hist)
+    
+    
+    
+    ticks = list(getattr(logger, "frames", []))
+    if len(ticks) != n:
+        # fallback if history got out of sync for any reason
+        ticks = list(range(n))
+
+    t0 = ticks[0] if ticks else 0
+    t1 = ticks[-1] if ticks else (t0 + 1)
+    dt_ticks = max(1, t1 - t0)
+
+
+
+    if n >= 2 and species_ids:
+        for sid in species_ids:
+            pts = []
+            for i, snap in enumerate(count_hist):
+                if not isinstance(snap, dict):
+                    continue
+                v = int(snap.get(sid, 0))
+                t = ticks[i]
+                x = inner.x + int(((t - t0) / dt_ticks) * (inner.w - 1))
+                y = inner.bottom - int((v / max_count) * (inner.h - 1))
+                pts.append((x, y))
+            if len(pts) >= 2:
+                pygame.draw.lines(content, get_species_color(sid), False, pts, 2)
+
+    # -----------------------------
+    # Right panel (totals)
+    # -----------------------------
+    pygame.draw.rect(content, (12, 12, 18), right_panel)
+    pygame.draw.rect(content, (110, 110, 150), right_panel, 1)
+
+    rx = right_panel.x + 10
+    ry = right_panel.y + 10
+
+    content.blit(font.render(f"Census every: {census_every} ticks", True, (220, 220, 240)), (rx, ry))
+    ry += 18
+
+    hist_len = len(getattr(logger, "frames", []))
+    content.blit(font.render(f"History: {hist_len} / {history_cap} snapshots", True, (220, 220, 240)), (rx, ry))
+    ry += 24
+
+    g, ins, car = (0, 0, 0)
+    if hasattr(logger, "latest_food"):
+        g, ins, car = logger.latest_food()
+    content.blit(font.render("Food totals:", True, (220, 220, 240)), (rx, ry))
+    ry += 18
+    content.blit(font.render(f"  Grass:   {g}", True, (200, 220, 200)), (rx, ry))
+    ry += 16
+    content.blit(font.render(f"  Insects: {ins}", True, (220, 220, 200)), (rx, ry))
+    ry += 16
+    content.blit(font.render(f"  Carcass: {car}", True, (220, 200, 200)), (rx, ry))
+    ry += 24
+
+    content.blit(font.render("Species counts:", True, (220, 220, 240)), (rx, ry))
+    ry += 18
+
+    latest_counts = logger.latest_counts() if hasattr(logger, "latest_counts") else {}
+    # normalize keys to ints (just in case)
+    try:
+        latest_counts = {int(k): int(v) for k, v in dict(latest_counts).items()}
+    except Exception:
+        latest_counts = {}
+
+    # Show S1..S(max seen) so extinct species still appear
+    if species_ids:
+        max_sid = int(max(species_ids))
+        all_sids = list(range(1, max_sid + 1))
+    else:
+        all_sids = []
+
+    line_h = 16
+    max_rows = int((right_panel.bottom - ry - 10) / line_h)
+    max_rows = max(0, min(max_rows, max_species_listed))
+
+    for sid in all_sids[:max_rows]:
+        cnt = int(latest_counts.get(sid, 0))
+        base = get_species_color(sid)
+
+        if cnt <= 0:
+            # dim the species color but keep it recognizable
+            col = (base[0] // 3, base[1] // 3, base[2] // 3)
+            label = f"  S{sid}: Extinct"
+        else:
+            col = base
+            label = f"  S{sid}: {cnt}"
+
+        # highlight the currently selected species (optional, but nice)
+        if selected_species is not None and sid == selected_species:
+            col = (min(255, col[0] + 40), min(255, col[1] + 40), min(255, col[2] + 40))
+
+        content.blit(font.render(label, True, col), (rx, ry))
+        ry += line_h
+
+    # if we ran out of vertical space, show a hint
+    if len(all_sids) > max_rows:
+        remaining = len(all_sids) - max_rows
+        content.blit(font.render(f"  (+{remaining} more...)", True, (170, 170, 190)), (rx, ry))
+        ry += line_h
+
+    # -----------------------------
+    # DNA panel + buttons
+    # -----------------------------
+    pygame.draw.rect(content, (12, 12, 18), dna_panel)
+    pygame.draw.rect(content, (110, 110, 150), dna_panel, 1)
+
+    prev_rect = pygame.Rect(dna_panel.x + 10, dna_panel.y + 10, 38, 24)
+    next_rect = pygame.Rect(dna_panel.right - 48, dna_panel.y + 10, 38, 24)
+    stats_state["prev_rect"] = prev_rect
+    stats_state["next_rect"] = next_rect
+
+    can_prev = stats_state.get("selected_idx", 0) > 0
+    can_next = stats_state.get("selected_idx", 0) < (len(species_ids) - 1)
+
+    draw_button(content, prev_rect, "<", enabled=can_prev)
+    draw_button(content, next_rect, ">", enabled=can_next)
+
+    # moved right so it doesn't overlap the "<" button
+    header_x = prev_rect.right + 10
+    header_y = dna_panel.y + 12
+    if selected_species is None:
+        content.blit(font.render("Viewing: (no species yet)", True, (220, 220, 240)), (header_x, header_y))
+    else:
+        content.blit(font.render(f"Viewing S{selected_species} DNA change (first census -> now)",
+                                 True, (220, 220, 240)), (header_x, header_y))
+
+    # triangles layout
+    tri_pad = 28
+    tri_y = dna_panel.y + 42
+    tri_h = dna_panel.h - 60
+    tri_w = (dna_panel.w - tri_pad * 4) // 3
+
+    t1 = pygame.Rect(dna_panel.x + tri_pad, tri_y, tri_w, tri_h)
+    t2 = pygame.Rect(t1.right + tri_pad, tri_y, tri_w, tri_h)
+    t3 = pygame.Rect(t2.right + tri_pad, tri_y, tri_w, tri_h)
+
+    if selected_species is not None and hasattr(logger, "first_and_last_dna"):
+        first_dna, last_dna = logger.first_and_last_dna(selected_species)
+        if first_dna is not None and last_dna is not None:
+            col_now = get_species_color(selected_species)
+            draw_dna_triangle(content, t1, "Senses",
+                              ("vision", "smell", "agility"),
+                              ("Vision", "Smell", "Agility"),
+                              first_dna, last_dna, col_now)
+            draw_dna_triangle(content, t2, "Body",
+                              ("size", "strength", "smart"),
+                              ("Size", "Strength", "Smart"),
+                              first_dna, last_dna, col_now)
+            draw_dna_triangle(content, t3, "Diet",
+                              ("meat", "grass", "insects"),
+                              ("Meat", "Grass", "Insects"),
+                              first_dna, last_dna, col_now)
+        else:
+            content.blit(font.render("No DNA data yet.", True, (220, 220, 240)),
+                         (dna_panel.x + 12, dna_panel.y + 60))
+    else:
+        content.blit(font.render("No DNA data yet.", True, (220, 220, 240)),
+                     (dna_panel.x + 12, dna_panel.y + 60))
+
+    # -----------------------------
+    # Extra section below (scroll target)
+    # -----------------------------
+    pygame.draw.rect(content, (12, 12, 18), extra_panel)
+    pygame.draw.rect(content, (110, 110, 150), extra_panel, 1)
+    content.blit(font.render("More stats sections will go here (scroll down).", True, (220, 220, 240)),
+                 (extra_panel.x + 10, extra_panel.y + 10))
+
+    # -----------------------------
+    # BLIT SCROLLED VIEWPORT
+    # -----------------------------
+    screen.blit(content, (0, 0), area=pygame.Rect(0, scroll_y, SCREEN_WIDTH, SCREEN_HEIGHT))
+
+    # fixed footer hint (not scrolling)
+    hint = font.render("Mouse wheel = scroll stats  |  S = close", True, (200, 200, 220))
+    screen.blit(hint, (18, SCREEN_HEIGHT - 22))
+ 
+
 # ======================
 # Main loop
 # ======================
 
 def main():
     pygame.init()
+    pygame.key.set_repeat(500, 30)  # (delay_ms, repeat_ms)
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
     pygame.display.set_caption("Critter World V3")
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("consolas", 16)
+    font_big = pygame.font.SysFont("consolas", 24)
 
     # Start with some random geysers
     world = World(WORLD_W, WORLD_H, num_geysers=DEFAULT_START_GEYSERS)
@@ -1997,17 +2828,24 @@ def main():
     context_menu_pos = (0, 0)        # screen coords
     context_menu_world = (0.0, 0.0)  # world coords where menu opened
 
+    # stats screen + logger
+    stats_state = {"selected_idx": 0, "species_ids": []}
+    stats_screen_visible = False
+    sim_tick_counter = 0
+    logger = WorldLogger(STATS_GRAPH_HISTORY)
+    logger.census(world, sim_tick_counter)
+
     # overlay mode (1=none, 2=food, 3=all)
     overlay_mode = OVERLAY_ALL
 
     # simulation tick control
-    sim_ticks_per_sec = 10           # start at 10 sim ticks per second
+    sim_ticks_per_sec = 25           # start at 10 sim ticks per second
     sim_tick_interval = 1.0 / sim_ticks_per_sec
     sim_accumulator = 0.0
     sim_paused = False
 
     # controls overlay toggle
-    show_controls = True
+    show_controls = False
 
     # critter spawn panel state
     critter_panel_visible = False
@@ -2024,6 +2862,24 @@ def main():
             if event.type == pygame.QUIT:
                 running = False
 
+            if stats_screen_visible:
+                if event.type == pygame.MOUSEWHEEL:
+                    dy = -event.y * stats_state.get("scroll_speed", 50)
+                    stats_state["scroll_y"] = clamp(stats_state.get("scroll_y", 0) + dy, 0, stats_state.get("max_scroll", 0))
+                    continue
+                # Let the user close it with S
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_s:
+                    stats_screen_visible = False
+                    continue
+                # Handle clicks for < and > buttons
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    mx, my = event.pos
+                    handle_stats_click(mx, my + stats_state.get("scroll_y", 0), logger, stats_state)
+                    continue
+                # Ignore other input while stats is open
+                elif event.type in (pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION):
+                    continue
+
             # keys
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
@@ -2034,6 +2890,9 @@ def main():
                     world.regenerate()
                     cam_x, cam_y = 0.0, 0.0
                     zoom = 1.0
+                    sim_tick_counter = 0
+                    logger.reset()
+                    logger.census(world, sim_tick_counter)
                     selected_geyser = None
                     selected_critter = None
                     context_menu_visible = False
@@ -2051,6 +2910,13 @@ def main():
                 elif event.key == pygame.K_h:
                     # Toggle controls overlay
                     show_controls = not show_controls
+                
+                elif event.key == pygame.K_s:
+                    stats_screen_visible = not stats_screen_visible
+                    if stats_screen_visible:
+                        # ensure we have at least one snapshot to display
+                        if len(logger.frames) == 0:
+                            logger.census(world, sim_tick_counter)
 
                 elif event.key == pygame.K_LEFT:
                     # Decrease tick rate (min 1)
@@ -2061,7 +2927,7 @@ def main():
 
                 elif event.key == pygame.K_RIGHT:
                     # Increase tick rate (max 60)
-                    if sim_ticks_per_sec < 60:
+                    if sim_ticks_per_sec < 100:
                         sim_ticks_per_sec += 1
                         sim_tick_interval = 1.0 / sim_ticks_per_sec
                         sim_accumulator = 0.0
@@ -2069,6 +2935,12 @@ def main():
                 elif event.key == pygame.K_DOWN:
                     # Pause/unpause sim
                     sim_paused = not sim_paused
+                    sim_accumulator = 0.0
+
+                    if sim_paused:
+                        sim_ticks_per_sec = 1
+                        sim_tick_interval = 1.0  # 1 second per tick
+
                     sim_accumulator = 0.0
 
                 # editing selected geyser stats
@@ -2286,9 +3158,13 @@ def main():
         # ========== SIMULATION STEP(S) ==========
         if not sim_paused and sim_ticks_per_sec > 0:
             sim_accumulator += dt
-            # Process fixed-size simulation steps
             while sim_accumulator >= sim_tick_interval:
                 world.update()
+                sim_tick_counter += 1
+
+                if STATS_CENSUS_EVERY_TICKS > 0 and (sim_tick_counter % STATS_CENSUS_EVERY_TICKS == 0):
+                    logger.census(world, sim_tick_counter)
+
                 sim_accumulator -= sim_tick_interval
 
         # If selected critter died, clear selection
@@ -2307,8 +3183,10 @@ def main():
         if overlay_mode == OVERLAY_ALL:
             draw_geysers(screen, world, cam_x, cam_y, tile_size, selected=selected_geyser)
 
+
         # critters always drawn
         draw_critters(screen, world, cam_x, cam_y, tile_size, selected=selected_critter)
+        draw_world_border(screen, world, cam_x, cam_y, tile_size)
 
         # --- NEW: line from selected critter to its current target ---
         if (
@@ -2370,6 +3248,8 @@ def main():
                 y += line_height
 
         # Right panel: selected geyser details (ALWAYS visible when one is selected)
+        lines = None
+        
         if selected_geyser is not None:
             g = selected_geyser
             lines = [
@@ -2403,37 +3283,56 @@ def main():
             bite_insect = CRITTER_EAT_UNITS_PER_TICK * CRITTER_ENERGY_PER_FOOD_UNIT * c.insect_eff
             bite_meat = CRITTER_EAT_UNITS_PER_TICK * CRITTER_ENERGY_PER_FOOD_UNIT * c.meat_eff
 
+            # compute ticks until starved assuming not moving
+            loss_per_tick = c._energy_loss_per_tick(False)
+            if loss_per_tick > 0.0:
+                ticks_until_starved = int(round(c.energy / loss_per_tick))
+            else:
+                ticks_until_starved = None
+
+            # breeding info: time until next breed (in ticks) and breed interval
+            breed_remaining = max(0, c.next_breed_age - c.age)
+            breed_interval = c.breed_interval
+
+            # estimate babies per breed (based on own Babies stat)
+            avg_babies_stat = c.babies
+            max_n = CRITTER_MAX_BABIES_PER_EVENT
+            base = avg_babies_stat * max_n
+
+            # bite/gain numbers for reference
+            bite_grass = CRITTER_EAT_UNITS_PER_TICK * CRITTER_ENERGY_PER_FOOD_UNIT * c.grass_eff
+            bite_insect = CRITTER_EAT_UNITS_PER_TICK * CRITTER_ENERGY_PER_FOOD_UNIT * c.insect_eff
+            bite_meat = CRITTER_EAT_UNITS_PER_TICK * CRITTER_ENERGY_PER_FOOD_UNIT * c.meat_eff
+            min_babies = clamp(int(round(base - 0.5)), 0, max_n)
+            max_babies = clamp(int(round(base + 0.5)), 0, max_n)
+            if min_babies == max_babies:
+                est_babies_text = f"{min_babies}"
+            else:
+                est_babies_text = f"{min_babies}-{max_babies}"
+
             lines = [
                 "Selected critter:",
-                f"  Species: {c.species_id}",
-                f"  Pos: ({c.x}, {c.y})",
+                f"  Critter ID: {c.uid}",
+                f"  Species ID: {c.species_id}",
                 f"  State: {c.state}",
-                f"  Energy: {c.energy:.3f}/{c.energy_max:.3f}",
+                f"  Energy: {c.energy:.3f}/{c.energy_max:.3f} "
+                + (f"({ticks_until_starved})" if ticks_until_starved is not None else "(est: inf)"),
                 f"  Age: {c.age} / {c.max_age} ticks",
-
-
-                # vision / smell + real ranges
                 f"  Vision: {c.vision:.2f}  (~{vision_tiles} tiles)",
-                f"  Smell:  {c.smell:.2f}  (~{smell_tiles} tiles)",
-
-                # min food threshold used when scanning tiles
-                f"  Min food/tile: {min_required}",
-
-                # bite gains
-                f"  Bite gain: G {bite_grass:.3f}  I {bite_insect:.3f}  M {bite_meat:.3f}",
-
+                f"  Stealth: {c.stealth:.2f}",
+                f"  Smell: {c.smell:.2f}  (~{smell_tiles} tiles)",
                 f"  Speed: {c.speed:.2f}",
                 f"  Might: {c.might:.2f}",
+                f"  Min Food/Tile: {min_required}",
                 f"  Metabolism: {c.metabolism:.2f}",
-                f"  Stealth: {c.stealth:.2f}",
-                f"  Babies: {c.babies:.2f}",
-                f"  Diet: G {c.grass_eff:.2f}  M {c.meat_eff:.2f}  I {c.insect_eff:.2f}",
+                f"  Breed in: {breed_remaining} ticks ({breed_interval} ticks)",
+                f"  Babies per Breed (est): {est_babies_text} (mean ~{base:.1f})",
+                f"  Bite gain: G {bite_grass:.3f}  I {bite_insect:.3f}  M {bite_meat:.3f}",
+                f"  Diet eff: G {c.grass_eff:.2f}  M {c.meat_eff:.2f}  I {c.insect_eff:.2f}",
             ]
 
-        else:
-            lines = None
-
-        if lines is not None:
+        # Right-side panel: draw selected geyser/critter details if present
+        if 'lines' in locals() and lines is not None:
             line_height = 18
             pad = 6
             max_w = max(font.size(line)[0] for line in lines)
@@ -2442,8 +3341,8 @@ def main():
             panel_x = SCREEN_WIDTH - panel_w - 8
             panel_y = 8
 
-            pygame.draw.rect(screen, (0, 0, 0),
-                             (panel_x, panel_y, panel_w, panel_h))
+
+            pygame.draw.rect(screen, (0, 0, 0), (panel_x, panel_y, panel_w, panel_h))
 
             y = panel_y + pad
             for line in lines:
@@ -2451,13 +3350,17 @@ def main():
                 screen.blit(surf, (panel_x + pad, y))
                 y += line_height
 
-        # critter spawn panel (drawn over world/HUD)
-        if critter_panel_visible:
-            draw_critter_panel(screen, font, critter_dna_values, critter_count_value)
+         # Drawing Pannels/Screens
+        if stats_screen_visible:
+            draw_stats_screen(screen, world, logger, stats_state, font, font_big)
+        else:
+            # critter spawn panel (drawn over world/HUD)
+            if critter_panel_visible:
+                draw_critter_panel(screen, font, critter_dna_values, critter_count_value)
 
-        # context menu (drawn over everything)
-        if context_menu_visible:
-            draw_context_menu(screen, font, context_menu_pos)
+            # context menu (drawn over everything)
+            if context_menu_visible:
+                draw_context_menu(screen, font, context_menu_pos)
 
         pygame.display.flip()
 

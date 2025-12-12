@@ -175,20 +175,32 @@ def adjust_group_even(dna_vals, group_start, idx_in_group, target):
 
 def compute_stats(dna):
     """
-    dna: dict with keys:
-      "Vision","Smell","Agility",
-      "Size","Strength","Smart",
-      "Meat","Grass","Insects"
+    Accepts either CritterWorldV3-style lowercase DNA keys:
+      vision/smell/agility, size/strength/smart, meat/grass/insects
+    OR the older DNAtester-style TitleCase keys:
+      Vision/Smell/Agility, Size/Strength/Smart, Meat/Grass/Insects
 
-    All returned stats are in [0, 1].
+    Returns the same stat math + factor keys as CritterWorldV3.
     """
-    visionF, sightF, agilityF = normalize3(dna["Vision"], dna["Smell"], dna["Agility"])
-    sizeF, strengthF, smartF = normalize3(dna["Size"], dna["Strength"], dna["Smart"])
-    meatF, grassF, insectF = normalize3(dna["Meat"], dna["Grass"], dna["Insects"])
+
+    def g(lower_key, upper_key, default=0.0):
+        if lower_key in dna:
+            return float(dna.get(lower_key, default))
+        return float(dna.get(upper_key, default))
+
+    visionF, smellF, agilityF = normalize3(
+        g("vision", "Vision"), g("smell", "Smell"), g("agility", "Agility")
+    )
+    sizeF, strengthF, smartF = normalize3(
+        g("size", "Size"), g("strength", "Strength"), g("smart", "Smart")
+    )
+    meatF, grassF, insectF = normalize3(
+        g("meat", "Meat"), g("grass", "Grass"), g("insects", "Insects")
+    )
 
     # Perception
     vision = clamp01(0.7 * visionF + 0.3 * smartF)
-    smell = clamp01(0.9 * sightF + 0.1 * smartF)
+    smell  = clamp01(0.9 * smellF  + 0.1 * smartF)
 
     # Movement & body
     speed = clamp01(0.85 * agilityF + 0.15 * (1.0 - sizeF))
@@ -201,11 +213,11 @@ def compute_stats(dna):
 
     # Lifespan & babies
     lifespan = clamp01(0.4 * sizeF + 0.35 * (1.0 - metabolism) + 0.25 * (1.0 - agilityF))
-    babies = clamp01(0.5 * metabolism + 0.4 * (1.0 - sizeF) + 0.1 * agilityF)
+    babies   = clamp01(0.5 * metabolism + 0.4 * (1.0 - sizeF) + 0.1 * agilityF)
 
     # Diet
-    grass_eff = clamp01(grassF)
-    meat_eff = clamp01(meatF)
+    grass_eff  = clamp01(grassF)
+    meat_eff   = clamp01(meatF)
     insect_eff = clamp01(insectF)
 
     return {
@@ -221,9 +233,14 @@ def compute_stats(dna):
         "GrassEff": grass_eff,
         "MeatEff": meat_eff,
         "InsectEff": insect_eff,
-        "visionF": visionF, "sightF": sightF, "agilityF": agilityF,
+
+        # Factors (CritterWorldV3 names)
+        "visionF": visionF, "smellF": smellF, "agilityF": agilityF,
         "sizeF": sizeF, "strengthF": strengthF, "smartF": smartF,
         "meatF": meatF, "grassF": grassF, "insectF": insectF,
+
+        # Back-compat so nothing explodes if something still references "sightF"
+        "sightF": smellF,
     }
 
 
